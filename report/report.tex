@@ -1,0 +1,141 @@
+\documentclass[11pt]{article}
+\usepackage[margin=0.85in]{geometry}
+\usepackage{mathpazo}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage{microtype}
+\usepackage{placeins}
+
+\definecolor{osuScarlet}{HTML}{BA0C2F}
+\definecolor{osuNavy}{HTML}{1C3F6E}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=osuNavy,
+  urlcolor=osuScarlet,
+  pdftitle={3D Dual-Costate gPINN Solution of Partial Default with Capital},
+  pdfauthor={Gabriel Mihalache / Antigravity}
+}
+
+\title{\textbf{Neural Network (Dual-Costate gPINN) Solution of the\\ Continuous-Time Partial Default Model with Capital}}
+\author{Experimental mesh-free JAX solver\\
+  \small Benchmarked against Gabriel Mihalache, \emph{Arrears, Investment, and the Persistence of Crises}}
+\date{}
+
+\begin{document}
+\maketitle
+
+\noindent
+This report documents a mesh-free physics-informed neural network (Dual-Costate gPINN) solution of the calibrated
+3D continuous-time sovereign partial default model with endogenous capital accumulation of Gabriel Mihalache
+(\emph{Arrears, Investment, and the Persistence of Crises}).
+The solver is written in JAX (\texttt{float64}) and trained strictly from an analytical initial guess with
+\emph{zero} finite-difference (FD) data used during initialization or training; the Fortran FD solution
+($81 \times 41 \times 33$ grid, $109{,}593$ nodes) is used solely for post-training evaluation.
+
+\section*{1. Method Summary}
+\begin{itemize}\setlength{\itemsep}{2pt}
+  \item \textbf{3D Modified MLPs (\texttt{src/nets.py}):} Two separate Modified MLPs (width 64, depth 4, $\tanh$, $26{,}626$ parameters total in \texttt{float64}) for $V(B,K,z)$ and $q(B,K,z)$ on linearly normalized inputs $(\tilde B, \tilde K, \tilde z)\in[-1,1]^3$, with economic output heads $V = V_{\mathrm{ss}} - 1.5 B + 0.5(K - K^*) + \mathcal{N}_V$ and $q = \sigma(2 + \mathcal{N}_q)\in(0,1)$, explicit state-constraint faces at $B\in\{0,\bar B\}$ and $K\in\{K_{\min},K_{\max}\}$, and explicit Neumann boundary faces ($V_z = q_z = 0$) at $z=\pm\bar z$.
+  \item \textbf{Exact \& Differentiable 3D Hamiltonian Policies (\texttt{src/model.py}):} $(d^*, S^{B*}, S^{K*}, c^*)$ are obtained directly from the static 3D Hamiltonian maximization (Propositions~1 and~2)—closed-form when $S^B$ is interior, and vectorized safeguarded Newton--bisection (with 1-step implicit differentiation) when the smooth underwriting standard ($\underline q=0.40, \omega=0.03, \bar\ell=0.10$) or state constraints bind. Verified node-by-node against the Fortran kernel across all $101{,}673$ interior nodes ($99.9$th percentile error $<10^{-6}$).
+  \item \textbf{Three-Stage Mesh-Free Training (\texttt{src/run\_all.py}):}
+    (1)~\emph{Grid-free 3D Neural Implicit Time Stepping} ($\Delta t: 0.10\to 1.50$, 100 outer steps, exact $\tau=0$ policies) to select the finite-horizon-limit equilibrium and eliminate spurious growing-bubble modes ($q_B>0, S^B>0$);
+    (2)~\emph{Coupled Homotopy PINN} (\texttt{L-BFGS-B} + 3D RAD + $z$-boundary-layer sampling, annealing $\tau: 2\times 10^{-3}\to 1.5\times 10^{-4}$ with balanced $V/q$ weights and monotonicity guards $q_B\le 0, q_K\ge 0$);
+    (3)~\emph{Balanced Smooth-Mask Dual-Costate gPINN} (\texttt{src/gpinn.py}), adding \emph{both} exact envelope-theorem costate PDEs---the debt costate $\partial_B R_V = 0$ for $V_B$ and the capital costate / investment Euler PDE $\partial_K R_V = 0$ for $V_K$---via forward-over-reverse \texttt{jax.jvp} with stage-frozen $C^\infty$ smooth masks away from kinks.
+\end{itemize}
+
+\clearpage
+\section*{2. Pointwise Accuracy, Quantitative Moments, and Episode Dynamics}
+
+\begin{table}[!ht]
+\centering
+\caption{Pointwise and FD-ergodic-weighted differences vs.\ the $81\times 41\times 33$ Fortran FD benchmark (exact $\tau=0$ policies, local CPU width-64 checkpoint).}
+\vspace{4pt}
+\footnotesize
+\begin{tabular}{lrrr}
+\toprule
+Quantity & RMSE (all grid) & $L_1$ (FD ergodic) & Max diff (all grid) \\
+\midrule
+Value $V(B,K,z)$ & $7.29\times 10^{-2}$ & $4.59\times 10^{-2}$ & $2.61\times 10^{-1}$ \\
+Bond price $q(B,K,z)$ & $2.18\times 10^{-2}$ & $1.73\times 10^{-2}$ & $1.27\times 10^{-1}$ \\
+Consumption $c(B,K,z)$ & $6.60\times 10^{-3}$ & $3.97\times 10^{-3}$ & $1.98\times 10^{-1}$ \\
+Debt drift $S^B(B,K,z)$ & $2.17\times 10^{-2}$ & $9.92\times 10^{-3}$ & $2.12\times 10^{-1}$ \\
+Capital drift $S^K(B,K,z)$ & $1.67\times 10^{-2}$ & $6.20\times 10^{-3}$ & $1.99\times 10^{-1}$ \\
+Tobin's $\mathcal{Q}(B,K,z)$ & $1.59\times 10^{-2}$ & $4.95\times 10^{-3}$ & $1.33\times 10^{-1}$ \\
+Default intensity $d(B,K,z)$ & $5.50\times 10^{-2}$ & $1.08\times 10^{-2}$ & $7.31\times 10^{-1}$ \\
+Spread & $3.14\times 10^{-2}$ & $3.61\times 10^{-3}$ & $2.65\times 10^{-1}$ \\
+\midrule
+\multicolumn{4}{l}{\footnotesize Continuous-time PDE residuals (exact $\tau=0$): median $|R_V|=8.77\times 10^{-4}$, median $|R_q|=2.61\times 10^{-3}$.} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[!ht]
+\centering
+\caption{Annual-accounting moments and default episode statistics on 600 common productivity paths $\times$ 250 years.}
+\vspace{4pt}
+\footnotesize
+\begin{tabular}{lrrrr}
+\toprule
+Moment & Data & FD (Fortran) & gPINN (3D JAX) & NN $-$ FD \\
+\midrule
+\multicolumn{5}{l}{\emph{Targeted Moments (Table 1)}} \\
+Partial default: frequency & 0.360 & 0.3441 & 0.4510 & $+0.1069$ \\
+Partial default: mean $\mid d>0$ & 0.380 & 0.4928 & 0.5333 & $+0.0404$ \\
+Partial default: s.d.\ $\mid d>0$ & 0.220 & 0.2372 & 0.2555 & $+0.0183$ \\
+Debt / output: mean & 0.320 & 0.2960 & 0.3663 & $+0.0704$ \\
+Debt / output: s.d. & 0.180 & 0.1708 & 0.1824 & $+0.0115$ \\
+Debt service / output: mean & 0.036 & 0.0351 & 0.0385 & $+0.0034$ \\
+Debt service / output: s.d. & 0.021 & 0.0183 & 0.0169 & $-0.0014$ \\
+Debt due / output: mean & 0.049 & 0.0494 & 0.0611 & $+0.0118$ \\
+Spread: s.d. & 0.041 & 0.0271 & 0.0404 & $+0.0133$ \\
+Output: persistence & 0.890 & 0.8934 & 0.8960 & $+0.0026$ \\
+Output: s.d. & 0.100 & 0.1203 & 0.1228 & $+0.0025$ \\
+Investment s.d.\ / output s.d. & 3.100 & 1.8648 & 1.8985 & $+0.0336$ \\
+\midrule
+\multicolumn{5}{l}{\emph{Untargeted \& Capital Moments}} \\
+Spread: mean & 0.053 & 0.0177 & 0.0293 & $+0.0115$ \\
+Consumption s.d.\ / output s.d. & 1.000 & 0.7678 & 0.7569 & $-0.0109$ \\
+Investment / output: mean & --- & 0.2147 & 0.2142 & $-0.0004$ \\
+Capital stock: mean & --- & 2.2132 & 2.2017 & $-0.0115$ \\
+$\mathrm{Corr}(\log I, \log Y)$ & --- & 0.9253 & 0.9244 & $-0.0009$ \\
+\midrule
+\multicolumn{5}{l}{\emph{Default Episode Dynamics (Untargeted)}} \\
+Mean episode duration (years) & 9.0 & 7.35 & 7.97 & $+0.62$ \\
+Median episode duration (years) & --- & 3.50 & 3.30 & $-0.20$ \\
+Share of episodes $> 2$ years & 0.65 & 0.712 & 0.684 & $-0.028$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\clearpage
+\section*{3. Comparison Figures (3D Dual-Costate gPINN vs.\ Fortran FD)}
+
+\begin{figure}[!ht]
+\centering
+\includegraphics[width=0.98\textwidth]{figures/fig_slices.pdf}
+\caption{1D slices at $K\approx K^*$ for three productivity levels ($z_{\mathrm{low}}, 0, z_{\mathrm{high}}$): value $V$, bond price $q$, default intensity $d$, debt drift $S^B$, Tobin's $\mathcal{Q}$, and consumption $c$. Solid: Fortran FD benchmark; dashed: 3D Dual-Costate gPINN.}
+\end{figure}
+
+\begin{figure}[!ht]
+\centering
+\includegraphics[width=0.95\textwidth]{figures/fig_state_space.pdf}
+\caption{$(B, K)$ state space at mean productivity ($z=0$), counterpart of Figure~OA.1: debt capacity $B_{\mathrm{pd}}(K)$ and bond price contours (left); stationary drift loci $S^B=0, S^K=0$ and 50\%/90\% ergodic density contours (right).}
+\end{figure}
+
+\clearpage
+\begin{figure}[!ht]
+\centering
+\includegraphics[width=0.98\textwidth]{figures/fig_episodes.pdf}
+\caption{Default episode dynamics on common productivity paths (counterpart of Figure~1 of the paper): medians across episodes for output, investment, capital, debt-to-output, and Tobin's $\mathcal{Q}$, and mean share in default. Solid navy: Fortran FD benchmark; dashed scarlet: 3D Dual-Costate gPINN.}
+\end{figure}
+
+\begin{figure}[!ht]
+\centering
+\includegraphics[width=0.92\textwidth]{figures/fig_errors.pdf}
+\caption{Pointwise absolute errors $|V_{\mathrm{NN}}-V_{\mathrm{FD}}|$, $|q_{\mathrm{NN}}-q_{\mathrm{FD}}|$, $|S^B_{\mathrm{NN}}-S^B_{\mathrm{FD}}|$, and $|S^K_{\mathrm{NN}}-S^K_{\mathrm{FD}}|$ in $(B,K)$ at $z=0$, overlaid with the FD 50\% and 90\% ergodic density contours (dashed white).}
+\end{figure}
+
+\end{document}
